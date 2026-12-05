@@ -97,8 +97,12 @@ struct JsonPair<'a> {
 fn first_object_node(tree: &Tree) -> Option<Node<'_>> {
     let root = tree.root_node();
     let mut cursor = root.walk();
-    root.named_children(&mut cursor)
-        .find(|n| n.kind() == "object")
+    for child in root.named_children(&mut cursor) {
+        if child.kind() == "object" {
+            return Some(child);
+        }
+    }
+    None
 }
 
 fn extract_json_pairs<'a>(source: &'a str, obj: Node<'a>) -> Option<Vec<JsonPair<'a>>> {
