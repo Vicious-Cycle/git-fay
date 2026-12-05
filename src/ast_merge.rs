@@ -68,6 +68,20 @@ pub fn try_ast_merge(
     let theirs_tree = parse_source(theirs, lang)?;
 
     if lang == SupportedLang::Json {
+        // The JSON merger re-renders the file with 2-space indentation and cannot
+        // represent comments, so bail out whenever that would change the user's file.
+        if ![base, ours, theirs]
+            .iter()
+            .all(|s| uses_two_space_indent(s))
+        {
+            return None;
+        }
+        if [&base_tree, &ours_tree, &theirs_tree]
+            .iter()
+            .any(|t| contains_kind(t.root_node(), "comment"))
+        {
+            return None;
+        }
         return merge_json_trees(base, &base_tree, ours, &ours_tree, theirs, &theirs_tree);
     }
 
@@ -80,6 +94,27 @@ pub fn try_ast_merge(
         theirs,
         &theirs_tree,
     )
+}
+
+fn contains_kind(node: Node<'_>, kind: &str) -> bool {
+    if node.kind() == kind {
+        return true;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if contains_kind(child, kind) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when the first indented line uses exactly two spaces (the style the JSON
+/// renderer produces). Tabs, 4-space indentation and minified JSON return false.
+fn uses_two_space_indent(src: &str) -> bool {
+    src.lines()
+        .find(|l| l.starts_with(' ') || l.starts_with('\t'))
+        .is_some_and(|l| l.starts_with("  ") && !l.starts_with("   "))
 }
 
 // ============================================================================
@@ -394,6 +429,55 @@ fn extract_top_level_items(
     Some(items)
 }
 
+struct SplitItems {
+    has_imports: bool,
+    /// Items before the first import (`package`, `'use client'`, docstring, `#![..]`).
+    prefix: Vec<TopLevelItem>,
+    imports: Vec<TopLevelItem>,
+    body: Vec<TopLevelItem>,
+}
+
+/// Splits top-level items into `prefix | imports | body`.
+/// Returns `None` if an import appears after code, because hoisting it would
+/// change the file's meaning.
+fn split_items(items: Vec<TopLevelItem>) -> Option<SplitItems> {
+    let Some(first_import) = items.iter().position(|i| i.is_import) else {
+        return Some(SplitItems {
+            has_imports: false,
+            prefix: Vec::new(),
+            imports: Vec::new(),
+            body: items,
+        });
+    };
+
+    let mut prefix = Vec::new();
+    let mut imports = Vec::new();
+    let mut body = Vec::new();
+    for (idx, item) in items.into_iter().enumerate() {
+        if idx < first_import {
+            prefix.push(item);
+        } else if item.is_import {
+            if !body.is_empty() {
+                return None;
+            }
+            imports.push(item);
+        } else {
+            body.push(item);
+        }
+    }
+
+    Some(SplitItems {
+        has_imports: true,
+        prefix,
+        imports,
+        body,
+    })
+}
+
+fn prefix_texts(split: &SplitItems) -> Vec<&str> {
+    split.prefix.iter().map(|i| i.text.as_str()).collect()
+}
+
 fn merge_code_trees(
     lang: SupportedLang,
     base: &str,
@@ -403,21 +487,27 @@ fn merge_code_trees(
     theirs: &str,
     theirs_tree: &Tree,
 ) -> Option<String> {
-    let base_items = extract_top_level_items(base, base_tree, lang)?;
-    let ours_items = extract_top_level_items(ours, ours_tree, lang)?;
-    let theirs_items = extract_top_level_items(theirs, theirs_tree, lang)?;
+    let b = split_items(extract_top_level_items(base, base_tree, lang)?)?;
+    let o = split_items(extract_top_level_items(ours, ours_tree, lang)?)?;
+    let t = split_items(extract_top_level_items(theirs, theirs_tree, lang)?)?;
 
-    let (base_imports, base_body): (Vec<_>, Vec<_>) =
-        base_items.into_iter().partition(|i| i.is_import);
-    let (ours_imports, ours_body): (Vec<_>, Vec<_>) =
-        ours_items.into_iter().partition(|i| i.is_import);
-    let (theirs_imports, theirs_body): (Vec<_>, Vec<_>) =
-        theirs_items.into_iter().partition(|i| i.is_import);
+    // If only some versions have imports we cannot tell where they belong.
+    if b.has_imports != o.has_imports || b.has_imports != t.has_imports {
+        return None;
+    }
+    // Whatever precedes the imports must be untouched on both sides.
+    if prefix_texts(&b) != prefix_texts(&o) || prefix_texts(&b) != prefix_texts(&t) {
+        return None;
+    }
 
-    let merged_imports = merge_import_lists(&base_imports, &ours_imports, &theirs_imports);
-    let merged_body = merge_body_items(&base_body, &ours_body, &theirs_body)?;
+    let merged_imports = merge_import_lists(&b.imports, &o.imports, &t.imports)?;
+    let merged_body = merge_body_items(&b.body, &o.body, &t.body)?;
 
     let mut sections: Vec<String> = Vec::new();
+    if !o.prefix.is_empty() {
+        let texts: Vec<&str> = o.prefix.iter().map(|i| i.text.as_str()).collect();
+        sections.push(texts.join("\n\n"));
+    }
     if !merged_imports.is_empty() {
         sections.push(merged_imports.join("\n"));
     }
@@ -432,14 +522,43 @@ fn merge_code_trees(
     }
 }
 
+/// A side that both removed and added keys may have *modified* an item in place
+/// (e.g. `import { a }` -> `import { a, b }`). If the other side also changed
+/// anything, combining the two would duplicate the item, so we refuse.
+fn is_ambiguous_edit(
+    base: &HashSet<&ItemKey>,
+    ours: &HashSet<&ItemKey>,
+    theirs: &HashSet<&ItemKey>,
+) -> bool {
+    let o_added = ours.difference(base).count();
+    let o_removed = base.difference(ours).count();
+    let t_added = theirs.difference(base).count();
+    let t_removed = base.difference(theirs).count();
+    let o_changed = o_added + o_removed > 0;
+    let t_changed = t_added + t_removed > 0;
+    (o_added > 0 && o_removed > 0 && t_changed) || (t_added > 0 && t_removed > 0 && o_changed)
+}
+
+fn other_keys(items: &[TopLevelItem]) -> HashSet<&ItemKey> {
+    items
+        .iter()
+        .filter(|i| matches!(i.key, ItemKey::Other(_)))
+        .map(|i| &i.key)
+        .collect()
+}
+
 fn merge_import_lists(
     base: &[TopLevelItem],
     ours: &[TopLevelItem],
     theirs: &[TopLevelItem],
-) -> Vec<String> {
+) -> Option<Vec<String>> {
     let base_set: HashSet<&ItemKey> = base.iter().map(|i| &i.key).collect();
     let ours_set: HashSet<&ItemKey> = ours.iter().map(|i| &i.key).collect();
     let theirs_set: HashSet<&ItemKey> = theirs.iter().map(|i| &i.key).collect();
+
+    if is_ambiguous_edit(&base_set, &ours_set, &theirs_set) {
+        return None;
+    }
 
     let mut out = Vec::new();
     let mut emitted: HashSet<&ItemKey> = HashSet::new();
@@ -458,7 +577,7 @@ fn merge_import_lists(
         }
     }
 
-    out
+    Some(out)
 }
 
 fn merge_body_items(
@@ -466,6 +585,12 @@ fn merge_body_items(
     ours: &[TopLevelItem],
     theirs: &[TopLevelItem],
 ) -> Option<Vec<String>> {
+    // Unnamed statements (e.g. `app.listen(3000)`) are keyed by their text, so an
+    // edit looks like remove+add. Refuse when both sides may have edited them.
+    if is_ambiguous_edit(&other_keys(base), &other_keys(ours), &other_keys(theirs)) {
+        return None;
+    }
+
     let base_map: HashMap<&ItemKey, &TopLevelItem> = base.iter().map(|i| (&i.key, i)).collect();
     let ours_map: HashMap<&ItemKey, &TopLevelItem> = ours.iter().map(|i| (&i.key, i)).collect();
     let theirs_map: HashMap<&ItemKey, &TopLevelItem> = theirs.iter().map(|i| (&i.key, i)).collect();
@@ -605,5 +730,109 @@ mod tests {
         assert!(merged.contains("use std::path::Path;"));
         assert!(merged.contains("fn a() {}"));
         assert!(merged.contains("fn b() {}"));
+    }
+
+    #[test]
+    fn test_go_package_clause_stays_before_imports() {
+        let base = "package main\n\nimport \"fmt\"\n\nfunc main() {}\n";
+        let ours =
+            "package main\n\nimport \"fmt\"\nimport \"os\"\n\nfunc main() {}\n\nfunc a() {}\n";
+        let theirs =
+            "package main\n\nimport \"fmt\"\nimport \"io\"\n\nfunc main() {}\n\nfunc b() {}\n";
+
+        let merged = try_ast_merge(base, ours, theirs, Some(Path::new("main.go")))
+            .expect("Go merge of separate imports should succeed");
+
+        assert!(merged.starts_with("package main"));
+        assert!(merged.contains("import \"os\""));
+        assert!(merged.contains("import \"io\""));
+        assert!(merged.contains("func a()"));
+        assert!(merged.contains("func b()"));
+    }
+
+    #[test]
+    fn test_go_grouped_import_edited_by_both_falls_back() {
+        let base = "package main\n\nimport (\n\t\"fmt\"\n)\n\nfunc main() {}\n";
+        let ours = "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {}\n";
+        let theirs = "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n)\n\nfunc main() {}\n";
+
+        assert!(try_ast_merge(base, ours, theirs, Some(Path::new("main.go"))).is_none());
+    }
+
+    #[test]
+    fn test_use_client_directive_stays_first() {
+        let base = "'use client';\n\nimport { a } from './a';\n\nexport function f() {}\n";
+        let ours = "'use client';\n\nimport { a } from './a';\nimport { b } from './b';\n\nexport function f() {}\n\nexport function g() {}\n";
+        let theirs = "'use client';\n\nimport { a } from './a';\nimport { c } from './c';\n\nexport function f() {}\n\nexport function h() {}\n";
+
+        let merged = try_ast_merge(base, ours, theirs, Some(Path::new("page.tsx")))
+            .expect("directive prefix should be preserved");
+
+        assert!(merged.starts_with("'use client';"));
+        assert!(merged.contains("import { b }"));
+        assert!(merged.contains("import { c }"));
+    }
+
+    #[test]
+    fn test_python_docstring_stays_first() {
+        let base = "\"\"\"doc\"\"\"\n\nimport os\n\ndef hello():\n    return 1\n";
+        let ours = "\"\"\"doc\"\"\"\n\nimport os\nimport sys\n\ndef hello():\n    return 1\n\ndef foo():\n    return 2\n";
+        let theirs = "\"\"\"doc\"\"\"\n\nimport os\nimport json\n\ndef hello():\n    return 1\n\ndef bar():\n    return 3\n";
+
+        let merged = try_ast_merge(base, ours, theirs, Some(Path::new("m.py")))
+            .expect("docstring prefix should be preserved");
+
+        assert!(merged.starts_with("\"\"\"doc\"\"\""));
+        assert!(merged.contains("import sys"));
+        assert!(merged.contains("import json"));
+    }
+
+    #[test]
+    fn test_import_after_code_falls_back() {
+        let base = "import { a } from './a';\n\nconst x = 1;\n";
+        let ours = "import { a } from './a';\n\nconst x = 1;\nimport { b } from './b';\n";
+        let theirs = "import { a } from './a';\nimport { c } from './c';\n\nconst x = 1;\n";
+
+        assert!(try_ast_merge(base, ours, theirs, Some(Path::new("a.ts"))).is_none());
+    }
+
+    #[test]
+    fn test_import_modified_by_both_sides_falls_back() {
+        let base = "import { a } from 'x';\n";
+        let ours = "import { a, b } from 'x';\n";
+        let theirs = "import { a, c } from 'x';\n";
+
+        assert!(try_ast_merge(base, ours, theirs, Some(Path::new("a.ts"))).is_none());
+    }
+
+    #[test]
+    fn test_unnamed_statement_edited_by_both_sides_falls_back() {
+        let base = "import { a } from './a';\n\napp.listen(3000);\n";
+        let ours = "import { a } from './a';\n\napp.listen(4000);\n";
+        let theirs = "import { a } from './a';\n\napp.listen(5000);\n";
+
+        assert!(try_ast_merge(base, ours, theirs, Some(Path::new("server.ts"))).is_none());
+    }
+
+    #[test]
+    fn test_json_with_comments_falls_back() {
+        let base = "{\n  // keep me\n  \"a\": 1\n}\n";
+        let ours = "{\n  // keep me\n  \"a\": 1,\n  \"b\": 2\n}\n";
+        let theirs = "{\n  // keep me\n  \"a\": 1,\n  \"c\": 3\n}\n";
+
+        assert!(try_ast_merge(base, ours, theirs, Some(Path::new("tsconfig.json"))).is_none());
+    }
+
+    #[test]
+    fn test_json_non_two_space_indent_falls_back() {
+        let base = "{\n\t\"a\": 1\n}\n";
+        let ours = "{\n\t\"a\": 1,\n\t\"b\": 2\n}\n";
+        let theirs = "{\n\t\"a\": 1,\n\t\"c\": 3\n}\n";
+        assert!(try_ast_merge(base, ours, theirs, Some(Path::new("a.json"))).is_none());
+
+        let base4 = "{\n    \"a\": 1\n}\n";
+        let ours4 = "{\n    \"a\": 1,\n    \"b\": 2\n}\n";
+        let theirs4 = "{\n    \"a\": 1,\n    \"c\": 3\n}\n";
+        assert!(try_ast_merge(base4, ours4, theirs4, Some(Path::new("a.json"))).is_none());
     }
 }

@@ -11,6 +11,7 @@ case "$OS" in
   Linux)
     case "$ARCH" in
       x86_64|amd64) TARGET="x86_64-unknown-linux-gnu" ;;
+      aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
       *) echo "Unsupported Linux architecture: $ARCH" >&2; exit 1 ;;
     esac
     ;;
@@ -33,6 +34,22 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "Downloading git-fay for ${TARGET}..."
 curl -fsSL "$URL" -o "${TMP_DIR}/git-fay.tar.gz"
+
+curl -fsSL "${URL}.sha256" -o "${TMP_DIR}/git-fay.tar.gz.sha256"
+EXPECTED="$(cut -d' ' -f1 "${TMP_DIR}/git-fay.tar.gz.sha256")"
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL="$(sha256sum "${TMP_DIR}/git-fay.tar.gz" | cut -d' ' -f1)"
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL="$(shasum -a 256 "${TMP_DIR}/git-fay.tar.gz" | cut -d' ' -f1)"
+else
+  echo "Need sha256sum or shasum to verify the download" >&2
+  exit 1
+fi
+if [ "$EXPECTED" != "$ACTUAL" ]; then
+  echo "Checksum mismatch, aborting." >&2
+  exit 1
+fi
+
 tar -xzf "${TMP_DIR}/git-fay.tar.gz" -C "$TMP_DIR"
 
 mkdir -p "$INSTALL_DIR"

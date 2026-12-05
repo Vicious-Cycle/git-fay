@@ -16,8 +16,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Built on the oldest supported runner so the binary works on older glibc.
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
             archive: tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
@@ -48,8 +52,9 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/git-fay" dist/git-fay
-          cp "target/${{ matrix.target }}/release/git-fay" dist/fay
+          cp "target/${{ matrix.target }}/release/fay" dist/fay
           tar -czf "git-fay-${{ matrix.target }}.tar.gz" -C dist git-fay fay
+          shasum -a 256 "git-fay-${{ matrix.target }}.tar.gz" > "git-fay-${{ matrix.target }}.tar.gz.sha256"
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
@@ -57,8 +62,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/git-fay.exe" "dist/git-fay.exe"
-          Copy-Item "target/${{ matrix.target }}/release/git-fay.exe" "dist/fay.exe"
+          Copy-Item "target/${{ matrix.target }}/release/fay.exe" "dist/fay.exe"
           Compress-Archive -Path dist/* -DestinationPath "git-fay-${{ matrix.target }}.zip"
+          $hash = (Get-FileHash "git-fay-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  git-fay-${{ matrix.target }}.zip" | Out-File -Encoding ascii "git-fay-${{ matrix.target }}.zip.sha256"
 
       - name: Upload Release Assets
         uses: softprops/action-gh-release@v2
@@ -66,3 +73,4 @@ jobs:
           files: |
             git-fay-*.tar.gz
             git-fay-*.zip
+            git-fay-*.sha256
