@@ -35,7 +35,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: End-to-end Git merge driver test
+      - name: End-to-end Git AST merge driver test
         run: |
           export PATH="$PWD/target/release:$PATH"
           TMP_REPO=$(mktemp -d)
@@ -46,20 +46,28 @@ jobs:
           git-fay init
           git-fay doctor
 
-          printf "line1\nline2\nline3\nline4\nline5\n" > app.ts
+          printf "import { core } from './core';\n\nexport function init() {\n  return core();\n}\n" > app.ts
+          printf '{\n  "name": "demo",\n  "dependencies": {\n    "react": "^18.0.0"\n  }\n}\n' > package.json
           git add .
           git commit -m "base"
 
           git checkout -b feature/a
-          printf "line1_a\nline2\nline3\nline4\nline5\n" > app.ts
-          git commit -am "edit top"
+          printf "import { core } from './core';\nimport { auth } from './auth';\n\nexport function init() {\n  return core();\n}\n\nexport function login() {\n  return auth();\n}\n" > app.ts
+          printf '{\n  "name": "demo",\n  "dependencies": {\n    "react": "^18.0.0",\n    "axios": "^1.7.0"\n  }\n}\n' > package.json
+          git commit -am "feature a"
 
           git checkout main
           git checkout -b feature/b
-          printf "line1\nline2\nline3\nline4\nline5_b\n" > app.ts
-          git commit -am "edit bottom"
+          printf "import { core } from './core';\nimport { logger } from './logger';\n\nexport function init() {\n  return core();\n}\n\nexport function logEvent() {\n  return logger();\n}\n" > app.ts
+          printf '{\n  "name": "demo",\n  "dependencies": {\n    "react": "^18.0.0",\n    "zod": "^3.23.0"\n  }\n}\n' > package.json
+          git commit -am "feature b"
 
           git merge feature/a --no-edit
-          grep -q "line1_a" app.ts
-          grep -q "line5_b" app.ts
-          echo "E2E merge test passed!"
+
+          grep -q "import { auth }" app.ts
+          grep -q "import { logger }" app.ts
+          grep -q "function login()" app.ts
+          grep -q "function logEvent()" app.ts
+          grep -q '"axios": "\^1.7.0"' package.json
+          grep -q '"zod": "\^3.23.0"' package.json
+          echo "E2E AST & JSON conflict-free merge test passed!"

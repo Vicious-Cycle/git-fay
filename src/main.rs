@@ -1,3 +1,4 @@
+mod ast_merge;
 mod git_setup;
 mod merger;
 

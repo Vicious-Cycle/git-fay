@@ -1,3 +1,4 @@
+use crate::ast_merge;
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::Path;
@@ -27,11 +28,17 @@ fn restore_line_endings(merged: String, use_crlf: bool) -> String {
 }
 
 /// Pure in-memory 3-way merge.
-/// Phase 1 provides fast-path equality checks, binary/UTF-8 safety, CRLF preservation,
-/// and deterministic 3-way merging via `diffy`.
-/// Phase 2 will plug Tree-sitter AST resolution in before falling back to line merge.
-pub fn merge_bytes(base: &[u8], ours: &[u8], theirs: &[u8]) -> MergeResult {
-    // Fast paths: zero work when one side is unchanged or both sides made identical edits
+/// 1. Fast-path byte equality checks
+/// 2. Binary / non-UTF-8 safety
+/// 3. Standard line-level 3-way merge via `diffy`
+/// 4. On line conflict, invokes Tree-sitter AST semantic merge (if file extension is supported)
+/// 5. Fail-safe fallback to standard conflict markers if true semantic conflict exists
+pub fn merge_bytes(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    file_path: Option<&Path>,
+) -> MergeResult {
     if ours == theirs {
         return MergeResult::Clean(ours.to_vec());
     }
@@ -42,7 +49,6 @@ pub fn merge_bytes(base: &[u8], ours: &[u8], theirs: &[u8]) -> MergeResult {
         return MergeResult::Clean(ours.to_vec());
     }
 
-    // Binary / non-UTF-8 safety: never corrupt non-text files
     let (Ok(base_str), Ok(ours_str), Ok(theirs_str)) = (
         std::str::from_utf8(base),
         std::str::from_utf8(ours),
@@ -59,7 +65,13 @@ pub fn merge_bytes(base: &[u8], ours: &[u8], theirs: &[u8]) -> MergeResult {
     match diffy::merge(&base_norm, &ours_norm, &theirs_norm) {
         Ok(merged) => MergeResult::Clean(restore_line_endings(merged, use_crlf).into_bytes()),
         Err(conflicted) => {
-            MergeResult::Conflict(restore_line_endings(conflicted, use_crlf).into_bytes())
+            if let Some(ast_merged) =
+                ast_merge::try_ast_merge(&base_norm, &ours_norm, &theirs_norm, file_path)
+            {
+                MergeResult::Clean(restore_line_endings(ast_merged, use_crlf).into_bytes())
+            } else {
+                MergeResult::Conflict(restore_line_endings(conflicted, use_crlf).into_bytes())
+            }
         }
     }
 }
@@ -72,7 +84,7 @@ pub fn run_merge_driver(
     ours_path: &Path,
     theirs_path: &Path,
     _marker_size: usize,
-    _file_path: Option<&Path>,
+    file_path: Option<&Path>,
 ) -> Result<bool> {
     let base = fs::read(base_path)
         .with_context(|| format!("failed to read base file {}", base_path.display()))?;
@@ -81,7 +93,9 @@ pub fn run_merge_driver(
     let theirs = fs::read(theirs_path)
         .with_context(|| format!("failed to read theirs file {}", theirs_path.display()))?;
 
-    match merge_bytes(&base, &ours, &theirs) {
+    let effective_path = file_path.or(Some(ours_path));
+
+    match merge_bytes(&base, &ours, &theirs, effective_path) {
         MergeResult::Clean(bytes) => {
             fs::write(ours_path, bytes).with_context(|| {
                 format!("failed to write merged output to {}", ours_path.display())
@@ -107,7 +121,7 @@ mod tests {
         let ours = b"fn a() { 1 }\n";
         let theirs = b"fn a() { 1 }\n";
         assert_eq!(
-            merge_bytes(base, ours, theirs),
+            merge_bytes(base, ours, theirs, None),
             MergeResult::Clean(ours.to_vec())
         );
     }
@@ -118,7 +132,7 @@ mod tests {
         let ours = b"line1\nline2\n";
         let theirs = b"line1\nline2_updated\n";
         assert_eq!(
-            merge_bytes(base, ours, theirs),
+            merge_bytes(base, ours, theirs, None),
             MergeResult::Clean(theirs.to_vec())
         );
     }
@@ -129,7 +143,7 @@ mod tests {
         let ours = b"line1_updated\nline2\n";
         let theirs = b"line1\nline2\n";
         assert_eq!(
-            merge_bytes(base, ours, theirs),
+            merge_bytes(base, ours, theirs, None),
             MergeResult::Clean(ours.to_vec())
         );
     }
@@ -141,17 +155,17 @@ mod tests {
         let theirs = b"line1\nline2\nline3\nline4\nline5_theirs\n";
         let expected = b"line1_ours\nline2\nline3\nline4\nline5_theirs\n";
         assert_eq!(
-            merge_bytes(base, ours, theirs),
+            merge_bytes(base, ours, theirs, None),
             MergeResult::Clean(expected.to_vec())
         );
     }
 
     #[test]
-    fn test_overlapping_changes_produce_conflict() {
+    fn test_overlapping_changes_produce_conflict_without_ast_resolution() {
         let base = b"let x = 1;\n";
         let ours = b"let x = 2;\n";
         let theirs = b"let x = 3;\n";
-        match merge_bytes(base, ours, theirs) {
+        match merge_bytes(base, ours, theirs, Some(Path::new("app.ts"))) {
             MergeResult::Conflict(bytes) => {
                 let text = String::from_utf8(bytes).unwrap();
                 assert!(text.contains("<<<<<<<"));
@@ -162,13 +176,33 @@ mod tests {
     }
 
     #[test]
+    fn test_ast_resolves_conflicting_imports_and_eof_functions() {
+        let base = b"import { a } from './a';\n\nfunction init() {}\n";
+        let ours =
+            b"import { a } from './a';\nimport { b } from './b';\n\nfunction init() {}\n\nfunction f1() {}\n";
+        let theirs =
+            b"import { a } from './a';\nimport { c } from './c';\n\nfunction init() {}\n\nfunction f2() {}\n";
+
+        match merge_bytes(base, ours, theirs, Some(Path::new("index.ts"))) {
+            MergeResult::Clean(bytes) => {
+                let text = String::from_utf8(bytes).unwrap();
+                assert!(text.contains("import { b }"));
+                assert!(text.contains("import { c }"));
+                assert!(text.contains("function f1()"));
+                assert!(text.contains("function f2()"));
+            }
+            MergeResult::Conflict(_) => panic!("expected AST merge to resolve conflict"),
+        }
+    }
+
+    #[test]
     fn test_crlf_preservation() {
         let base = b"a\r\nb\r\nc\r\nd\r\ne\r\n";
         let ours = b"a_1\r\nb\r\nc\r\nd\r\ne\r\n";
         let theirs = b"a\r\nb\r\nc\r\nd\r\ne_2\r\n";
         let expected = b"a_1\r\nb\r\nc\r\nd\r\ne_2\r\n";
         assert_eq!(
-            merge_bytes(base, ours, theirs),
+            merge_bytes(base, ours, theirs, None),
             MergeResult::Clean(expected.to_vec())
         );
     }
@@ -179,7 +213,7 @@ mod tests {
         let ours = &[0x00, 0xFE, 0x10];
         let theirs = &[0x00, 0xFD, 0x10];
         assert_eq!(
-            merge_bytes(base, ours, theirs),
+            merge_bytes(base, ours, theirs, None),
             MergeResult::Conflict(ours.to_vec())
         );
     }
