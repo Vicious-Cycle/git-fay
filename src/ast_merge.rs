@@ -41,6 +41,30 @@ impl SupportedLang {
     }
 }
 
+/// Records why `fay` fell back to a normal conflict.
+/// Set `FAY_DEBUG=1` to print to stderr, or `FAY_DEBUG=/path/to/file` to append to a file.
+pub fn debug_log(msg: &str) {
+    use std::io::Write;
+    let Some(target) = std::env::var_os("FAY_DEBUG") else {
+        return;
+    };
+    let line = format!("fay: {msg}\n");
+    if target == "1" {
+        eprint!("{line}");
+    } else if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&target)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn bail<T>(reason: &str) -> Option<T> {
+    debug_log(&format!("reason: {reason}"));
+    None
+}
+
 fn parse_source(source: &str, lang: SupportedLang) -> Option<Tree> {
     let mut parser = Parser::new();
     parser.set_language(&lang.ts_language()).ok()?;
@@ -60,12 +84,22 @@ pub fn try_ast_merge(
     theirs: &str,
     file_path: Option<&Path>,
 ) -> Option<String> {
-    let path = file_path?;
-    let lang = SupportedLang::from_path(path)?;
+    let Some(path) = file_path else {
+        return bail("no file path");
+    };
+    let Some(lang) = SupportedLang::from_path(path) else {
+        return bail("unsupported file type");
+    };
 
-    let base_tree = parse_source(base, lang)?;
-    let ours_tree = parse_source(ours, lang)?;
-    let theirs_tree = parse_source(theirs, lang)?;
+    let Some(base_tree) = parse_source(base, lang) else {
+        return bail("base version does not parse");
+    };
+    let Some(ours_tree) = parse_source(ours, lang) else {
+        return bail("ours version does not parse");
+    };
+    let Some(theirs_tree) = parse_source(theirs, lang) else {
+        return bail("theirs version does not parse");
+    };
 
     if lang == SupportedLang::Json {
         // The JSON merger re-renders the file with 2-space indentation and cannot
@@ -74,15 +108,16 @@ pub fn try_ast_merge(
             .iter()
             .all(|s| uses_two_space_indent(s))
         {
-            return None;
+            return bail("json: not indented with exactly two spaces");
         }
         if [&base_tree, &ours_tree, &theirs_tree]
             .iter()
             .any(|t| contains_kind(t.root_node(), "comment"))
         {
-            return None;
+            return bail("json: contains comments");
         }
-        return merge_json_trees(base, &base_tree, ours, &ours_tree, theirs, &theirs_tree);
+        return merge_json_trees(base, &base_tree, ours, &ours_tree, theirs, &theirs_tree)
+            .or_else(|| bail("json: same key changed differently, or unsupported shape"));
     }
 
     merge_code_trees(
@@ -474,6 +509,18 @@ fn split_items(items: Vec<TopLevelItem>) -> Option<SplitItems> {
     })
 }
 
+fn items_for(source: &str, tree: &Tree, lang: SupportedLang, which: &str) -> Option<SplitItems> {
+    let Some(items) = extract_top_level_items(source, tree, lang) else {
+        return bail(&format!(
+            "{which}: duplicate top-level name or dangling comment"
+        ));
+    };
+    let Some(split) = split_items(items) else {
+        return bail(&format!("{which}: import appears after code"));
+    };
+    Some(split)
+}
+
 fn prefix_texts(split: &SplitItems) -> Vec<&str> {
     split.prefix.iter().map(|i| i.text.as_str()).collect()
 }
@@ -487,17 +534,17 @@ fn merge_code_trees(
     theirs: &str,
     theirs_tree: &Tree,
 ) -> Option<String> {
-    let b = split_items(extract_top_level_items(base, base_tree, lang)?)?;
-    let o = split_items(extract_top_level_items(ours, ours_tree, lang)?)?;
-    let t = split_items(extract_top_level_items(theirs, theirs_tree, lang)?)?;
+    let b = items_for(base, base_tree, lang, "base")?;
+    let o = items_for(ours, ours_tree, lang, "ours")?;
+    let t = items_for(theirs, theirs_tree, lang, "theirs")?;
 
     // If only some versions have imports we cannot tell where they belong.
     if b.has_imports != o.has_imports || b.has_imports != t.has_imports {
-        return None;
+        return bail("imports exist in only some of the three versions");
     }
     // Whatever precedes the imports must be untouched on both sides.
     if prefix_texts(&b) != prefix_texts(&o) || prefix_texts(&b) != prefix_texts(&t) {
-        return None;
+        return bail("header before the imports changed (package / directive / docstring)");
     }
 
     let merged_imports = merge_import_lists(&b.imports, &o.imports, &t.imports)?;
@@ -557,7 +604,7 @@ fn merge_import_lists(
     let theirs_set: HashSet<&ItemKey> = theirs.iter().map(|i| &i.key).collect();
 
     if is_ambiguous_edit(&base_set, &ours_set, &theirs_set) {
-        return None;
+        return bail("an import was edited on one side while the other side also changed imports");
     }
 
     let mut out = Vec::new();
@@ -588,7 +635,7 @@ fn merge_body_items(
     // Unnamed statements (e.g. `app.listen(3000)`) are keyed by their text, so an
     // edit looks like remove+add. Refuse when both sides may have edited them.
     if is_ambiguous_edit(&other_keys(base), &other_keys(ours), &other_keys(theirs)) {
-        return None;
+        return bail("an unnamed top-level statement was edited on one side while the other side also changed statements");
     }
 
     let base_map: HashMap<&ItemKey, &TopLevelItem> = base.iter().map(|i| (&i.key, i)).collect();
@@ -615,9 +662,13 @@ fn merge_body_items(
                 out.push(ov.text.clone());
             }
             (Some(bv), Some(ov), None) if bv.text == ov.text => {}
-            (Some(_), Some(_), None) => return None,
+            (Some(_), Some(_), None) => {
+                return bail("a declaration was modified on one side and deleted on the other")
+            }
             (Some(bv), None, Some(tv)) if bv.text == tv.text => {}
-            (Some(_), None, Some(_)) => return None,
+            (Some(_), None, Some(_)) => {
+                return bail("a declaration was deleted on one side and modified on the other")
+            }
             (None, Some(ov), None) => {
                 out.push(ov.text.clone());
             }
@@ -631,10 +682,12 @@ fn merge_body_items(
                 out.push(ov.text.clone());
             }
             (Some(bv), Some(ov), Some(tv)) => {
-                let merged_decl = diffy::merge(&bv.text, &ov.text, &tv.text).ok()?;
+                let Ok(merged_decl) = diffy::merge(&bv.text, &ov.text, &tv.text) else {
+                    return bail("the same declaration was edited in overlapping lines");
+                };
                 out.push(merged_decl);
             }
-            _ => return None,
+            _ => return bail("unexpected top-level shape"),
         }
     }
 

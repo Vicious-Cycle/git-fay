@@ -2,6 +2,7 @@ use crate::ast_merge;
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MergeResult {
@@ -76,6 +77,66 @@ pub fn merge_bytes(
     }
 }
 
+/// AST-only merge attempt (no line-level merge first). Returns the merged bytes
+/// when the structural merge is unambiguous.
+pub fn ast_only(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    file_path: Option<&Path>,
+) -> Option<Vec<u8>> {
+    let (Ok(base_str), Ok(ours_str), Ok(theirs_str)) = (
+        std::str::from_utf8(base),
+        std::str::from_utf8(ours),
+        std::str::from_utf8(theirs),
+    ) else {
+        ast_merge::debug_log("reason: file is not valid UTF-8");
+        return None;
+    };
+    let use_crlf = ours_str.contains("\r\n");
+    let merged = ast_merge::try_ast_merge(
+        &normalize_lf(base_str),
+        &normalize_lf(ours_str),
+        &normalize_lf(theirs_str),
+        file_path,
+    )?;
+    Some(restore_line_endings(merged, use_crlf).into_bytes())
+}
+
+/// Line-level 3-way merge using Git's own algorithm (`git merge-file`), so that
+/// fay never conflicts where plain Git would have merged cleanly.
+/// Returns `(clean, output)`, or `None` if `git merge-file` is unavailable or failed.
+fn git_merge_file(
+    base: &Path,
+    ours: &Path,
+    theirs: &Path,
+    marker_size: usize,
+) -> Option<(bool, Vec<u8>)> {
+    let marker_arg = format!("--marker-size={marker_size}");
+    let output = Command::new("git")
+        .args([
+            "merge-file",
+            "-p",
+            marker_arg.as_str(),
+            "-L",
+            "ours",
+            "-L",
+            "base",
+            "-L",
+            "theirs",
+        ])
+        .arg(ours)
+        .arg(base)
+        .arg(theirs)
+        .output()
+        .ok()?;
+    match output.status.code() {
+        Some(0) => Some((true, output.stdout)),
+        Some(n) if (1..=127).contains(&n) => Some((false, output.stdout)),
+        _ => None,
+    }
+}
+
 /// Executes the Git custom merge driver protocol:
 /// Reads %O (base), %A (ours), %B (theirs), writes the merged output back to %A,
 /// and returns `Ok(true)` for a clean merge (exit 0) or `Ok(false)` for a conflict (exit 1).
@@ -83,7 +144,7 @@ pub fn run_merge_driver(
     base_path: &Path,
     ours_path: &Path,
     theirs_path: &Path,
-    _marker_size: usize,
+    marker_size: usize,
     file_path: Option<&Path>,
 ) -> Result<bool> {
     let base = fs::read(base_path)
@@ -95,14 +156,28 @@ pub fn run_merge_driver(
 
     let effective_path = file_path.or(Some(ours_path));
 
-    match merge_bytes(&base, &ours, &theirs, effective_path) {
+    let result = match git_merge_file(base_path, ours_path, theirs_path, marker_size) {
+        Some((true, merged)) => MergeResult::Clean(merged),
+        Some((false, conflicted)) => match ast_only(&base, &ours, &theirs, effective_path) {
+            Some(merged) => MergeResult::Clean(merged),
+            None => MergeResult::Conflict(conflicted),
+        },
+        None => merge_bytes(&base, &ours, &theirs, effective_path),
+    };
+
+    let name = effective_path
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    match result {
         MergeResult::Clean(bytes) => {
+            ast_merge::debug_log(&format!("-> merged {name}"));
             fs::write(ours_path, bytes).with_context(|| {
                 format!("failed to write merged output to {}", ours_path.display())
             })?;
             Ok(true)
         }
         MergeResult::Conflict(bytes) => {
+            ast_merge::debug_log(&format!("-> conflict {name}"));
             fs::write(ours_path, bytes).with_context(|| {
                 format!("failed to write conflict output to {}", ours_path.display())
             })?;
@@ -216,5 +291,48 @@ mod tests {
             merge_bytes(base, ours, theirs, None),
             MergeResult::Conflict(ours.to_vec())
         );
+    }
+    /// Runs the full driver on three in-memory versions inside a scratch dir.
+    fn run_driver(name: &str, base: &str, ours: &str, theirs: &str) -> (bool, String) {
+        let dir = std::env::temp_dir().join(format!("fay-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (b, o, t) = (dir.join("base"), dir.join("ours"), dir.join("theirs"));
+        fs::write(&b, base).unwrap();
+        fs::write(&o, ours).unwrap();
+        fs::write(&t, theirs).unwrap();
+        let clean = run_merge_driver(&b, &o, &t, 7, Some(Path::new(name))).unwrap();
+        let out = fs::read_to_string(&o).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        (clean, out)
+    }
+
+    #[test]
+    fn test_driver_line_merge_matches_git_on_plain_text() {
+        let base = "a\nb\nc\nd\ne\nf\ng\n";
+        let ours = "A\nb\nc\nd\ne\nf\ng\n";
+        let theirs = "a\nb\nc\nd\ne\nf\nG\n";
+        let (clean, out) = run_driver("notes.txt", base, ours, theirs);
+        assert!(clean);
+        assert_eq!(out, "A\nb\nc\nd\ne\nf\nG\n");
+    }
+
+    #[test]
+    fn test_driver_real_conflict_keeps_markers() {
+        let (clean, out) = run_driver("notes.txt", "x\n", "y\n", "z\n");
+        assert!(!clean);
+        assert!(out.contains("<<<<<<<"));
+        assert!(out.contains(">>>>>>>"));
+    }
+
+    #[test]
+    fn test_driver_never_conflicts_where_git_merges_cleanly() {
+        // Regression shape for the ctx.py case: non-overlapping edits in Python.
+        let base = "def f():\n    x = 1\n    return x\n\n\ndef g():\n    y = 2\n    return y\n";
+        let ours = "def f():\n    x = 10\n    return x\n\n\ndef g():\n    y = 2\n    return y\n";
+        let theirs = "def f():\n    x = 1\n    return x\n\n\ndef g():\n    y = 20\n    return y\n";
+        let (clean, out) = run_driver("m.py", base, ours, theirs);
+        assert!(clean);
+        assert!(out.contains("x = 10") && out.contains("y = 20"));
     }
 }

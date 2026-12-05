@@ -4,41 +4,14 @@
 [![Release](https://img.shields.io/github/v/release/Vicious-Cycle/git-fay)](https://github.com/Vicious-Cycle/git-fay/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**AST-aware Git merge driver written in Rust: fewer pointless conflicts, never a guessed merge.**
+**Stop resolving `import` and `package.json` conflicts by hand.**
+`fay` is a Git merge driver that merges them automatically, and falls back to a normal Git conflict whenever it isn't sure.
 
-Stop fixing pointless `import`, `package.json`, and adjacent-function merge conflicts by hand—especially when parallel branches or AI coding agents touch the same files.
+<!-- TODO: add demo.gif here (10-15s: two branches, `git merge`, conflict vs. fay) -->
 
-`fay` plugs directly into Git's native `merge` driver interface (`merge=fay`). You keep using `git merge`, `git rebase`, and `git pull` normally while `fay` resolves structural conflicts in milliseconds.
+Two branches (or two AI coding agents) both add an import and a function to the same file? Plain Git stops. `fay` keeps both:
 
-## Install
-
-### Linux & macOS (one-line installer)
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/Vicious-Cycle/git-fay/main/install.sh | sh
-```
-
-### Windows & Prebuilt Binaries
-
-Download the latest archive from [GitHub Releases](https://github.com/Vicious-Cycle/git-fay/releases/latest) (single binary, no runtime dependencies besides `git` and the system C library).
-
-## Quick Start
-
-```sh
-# Inside any Git repository
-fay init
-
-# Verify Git config and .gitattributes
-fay doctor
-```
-
-You can invoke the CLI as `fay`, `git-fay`, or `git fay`.
-
-## Before vs. After
-
-When two branches both add an import and a new function at the bottom of `app.ts` (or add different dependencies to `package.json`):
-
-**Standard `git merge`:**
+**Plain `git merge`:**
 
 ```ts
 <<<<<<< HEAD
@@ -48,7 +21,7 @@ import { logger } from './logger';
 >>>>>>> feature/b
 ```
 
-**With `git-fay`:**
+**With `fay`:**
 
 ```ts
 import { core } from './core';
@@ -56,47 +29,85 @@ import { auth } from './auth';
 import { logger } from './logger';
 ```
 
-Both imports, both functions, and both `package.json` keys are merged cleanly with **exit code 0**.
+~1.9 MB single binary. No runtime dependencies besides `git`. You keep using `git merge`, `git rebase` and `git pull` as usual.
 
-Install from source with `cargo install --locked --git https://github.com/Vicious-Cycle/git-fay` (installs both `git-fay` and `fay`).
+## Install
 
-## Supported Languages
+**Linux & macOS**
 
-Powered by official **Tree-sitter** grammars:
+```sh
+curl -fsSL https://raw.githubusercontent.com/Vicious-Cycle/git-fay/main/install.sh | sh
+```
 
-| Language | Extensions | What `fay` resolves |
+**Windows & other platforms:** download the archive from [GitHub Releases](https://github.com/Vicious-Cycle/git-fay/releases/latest).
+
+**From source:**
+
+```sh
+cargo install --locked --git https://github.com/Vicious-Cycle/git-fay
+```
+
+## Use
+
+```sh
+cd your-repo
+fay init      # registers the merge driver and updates .gitattributes
+fay doctor    # checks that everything is wired up
+```
+
+That's it. The next conflict in a supported file is resolved for you. Undo with `fay uninstall`.
+
+## What it merges
+
+| Language | Files | Resolved automatically |
 | :--- | :--- | :--- |
-| TypeScript / TSX | `.ts`, `.tsx` | Imports, exports, top-level functions, types, classes |
-| JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | Imports, exports, top-level declarations |
-| Python | `.py` | `import` / `from ... import`, functions, classes |
+| TypeScript / JavaScript | `.ts` `.tsx` `.js` `.jsx` `.mjs` `.cjs` | imports, top-level declarations |
+| Python | `.py` | imports, top-level functions and classes |
 | Rust | `.rs` | `use` declarations, top-level items |
-| Go | `.go` | `import` declarations, top-level functions & types |
-| JSON | `.json` | Recursive key-level object merging (`package.json`, `tsconfig.json`) |
+| Go | `.go` | imports, top-level functions and types |
+| JSON | `.json` | object keys, recursively (`package.json`, ...) |
 
-## Safety Guarantee (Fail-Safe)
+Built on Tree-sitter grammars.
 
-`fay` **never guesses**.
-1. Fast-path byte checks handle identical or one-sided edits immediately.
-2. Standard 3-way merge runs first to preserve formatting when there is no line conflict.
-3. On conflict, `fay` parses all three versions with Tree-sitter and resolves **only 100% deterministic structural edits**.
-4. If two branches modify the exact same line inside a function or the same JSON key to different values, `fay` safely falls back to standard Git conflict markers (`exit 1`).
+## It never guesses
 
-## Known Limitations
+1. If one side didn't change, or both sides made the same change, nothing special happens.
+2. Otherwise Git's normal line merge runs first.
+3. Only if that conflicts does `fay` parse all three versions and merge *unambiguous* structural additions.
+4. In any doubt, you get the standard conflict markers and exit code 1, exactly as without `fay`.
 
-`fay` prefers a normal Git conflict over a risky merge. It falls back to conflict markers when:
+"Doubt" includes: the same line or JSON key edited on both sides, the same import edited on both sides, code that appears between imports, a changed `package` / `'use client'` / docstring header, JSON with comments or non-2-space indentation, and files that don't parse.
 
-- an import appears after code, or something sits before the imports and changed (`package`, `'use client'`, docstrings, `#![..]`);
-- both branches edited the same import statement or the same unnamed top-level statement (e.g. `app.listen(3000)`);
-- a JSON file has comments, or is not indented with exactly two spaces (it would otherwise be re-formatted);
-- a file does not parse cleanly with Tree-sitter.
+### How well does it hold up?
 
-When both branches add new top-level declarations, the other branch's additions are placed after the declarations of the current branch, so top-level order may differ from a manual merge.
+We took 156 real Python files from two open-source repositories and, for each, created two branches that each add an import and a function in the same spot, then merged them:
+
+| Outcome | Files |
+| :--- | ---: |
+| Merged cleanly (valid, both additions present, docstring intact) | 144 |
+| Fell back to a normal conflict | 12 |
+| Produced wrong or invalid output | **0** |
+
+This is a synthetic stress test (Python only, additive changes). The unit tests and an end-to-end CI test cover TypeScript, Go, Rust and JSON. [Open an issue](../../issues) if you find a merge that went wrong.
+
+## Known limitations
+
+- When both branches add new top-level declarations, the other branch's additions are placed after the current branch's declarations, so top-level order can differ from a manual merge.
+- Only top-level structure is merged. Edits inside the same function body are left to Git.
 
 ## Commands
 
-- `fay init` — Configure `.git/config` and `.gitattributes` for the current repo (`--global` for `~/.gitconfig`)
-- `fay doctor` — Check `git`, `merge.fay.driver`, and `.gitattributes`
-- `fay uninstall` — Cleanly remove `git-fay` configuration from the repo (or `--global`)
+| Command | What it does |
+| :--- | :--- |
+| `fay init [--global]` | Configure Git and `.gitattributes` for this repo (or globally) |
+| `fay doctor` | Check `git`, `merge.fay.driver` and `.gitattributes` |
+| `fay uninstall [--global]` | Remove the configuration |
+
+`fay`, `git-fay` and `git fay` all work.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). The golden rule: when in doubt, return a conflict instead of guessing.
 
 ## License
 
