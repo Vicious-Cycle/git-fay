@@ -83,8 +83,9 @@ pub fn run_merge_driver(
 
     match merge_bytes(&base, &ours, &theirs) {
         MergeResult::Clean(bytes) => {
-            fs::write(ours_path, bytes)
-                .with_context(|| format!("failed to write merged output to {}", ours_path.display()))?;
+            fs::write(ours_path, bytes).with_context(|| {
+                format!("failed to write merged output to {}", ours_path.display())
+            })?;
             Ok(true)
         }
         MergeResult::Conflict(bytes) => {
@@ -105,7 +106,10 @@ mod tests {
         let base = b"fn a() {}\n";
         let ours = b"fn a() { 1 }\n";
         let theirs = b"fn a() { 1 }\n";
-        assert_eq!(merge_bytes(base, ours, theirs), MergeResult::Clean(ours.to_vec()));
+        assert_eq!(
+            merge_bytes(base, ours, theirs),
+            MergeResult::Clean(ours.to_vec())
+        );
     }
 
     #[test]

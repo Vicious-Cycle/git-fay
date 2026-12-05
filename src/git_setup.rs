@@ -174,11 +174,16 @@ pub fn doctor() -> Result<bool> {
             if content.contains("merge=fay") {
                 println!("[ok] .gitattributes contains merge=fay rules");
             } else {
-                println!("[warn] .gitattributes exists but has no merge=fay rules (run `fay init`)");
+                println!(
+                    "[warn] .gitattributes exists but has no merge=fay rules (run `fay init`)"
+                );
                 all_ok = false;
             }
         } else {
-            println!("[warn] no .gitattributes found in {} (run `fay init`)", root.display());
+            println!(
+                "[warn] no .gitattributes found in {} (run `fay init`)",
+                root.display()
+            );
             all_ok = false;
         }
     } else {
@@ -194,9 +199,8 @@ mod tests {
 
     #[test]
     fn test_strip_managed_block_preserves_user_rules() {
-        let input = format!(
-            "*.png binary\n\n{ATTR_START}\n*.ts merge=fay\n{ATTR_END}\n*.svg text\n"
-        );
+        let input =
+            format!("*.png binary\n\n{ATTR_START}\n*.ts merge=fay\n{ATTR_END}\n*.svg text\n");
         let stripped = strip_managed_block(&input);
         assert_eq!(stripped, "*.png binary\n\n*.svg text\n");
     }

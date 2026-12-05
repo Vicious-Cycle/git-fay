@@ -87,15 +87,13 @@ fn main() -> ExitCode {
             theirs,
             marker_size,
             path,
-        } => {
-            match merger::run_merge_driver(&base, &ours, &theirs, marker_size, path.as_deref()) {
-                Ok(true) => ExitCode::from(0),
-                Ok(false) => ExitCode::from(1),
-                Err(err) => {
-                    eprintln!("fay merge-driver error: {err:#}");
-                    ExitCode::from(2)
-                }
+        } => match merger::run_merge_driver(&base, &ours, &theirs, marker_size, path.as_deref()) {
+            Ok(true) => ExitCode::from(0),
+            Ok(false) => ExitCode::from(1),
+            Err(err) => {
+                eprintln!("fay merge-driver error: {err:#}");
+                ExitCode::from(2)
             }
-        }
+        },
     }
 }

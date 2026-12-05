@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Zero-conflict AST-aware Git merge driver"
 license = "MIT"
-repository = "https://github.com/YOUR_USERNAME/git-fay"
+repository = "https://github.com/Vicious-Cycle/git-fay"
 keywords = ["git", "merge", "ast", "tree-sitter", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 
