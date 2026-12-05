@@ -1,10 +1,8 @@
 # git-fay (`fay`)
 
-[[https://github.com/Vicious-Cycle/git-fay/actions/workflows/ci.yml/badge.svg]](https://github.com/Vicious-Cycle/git-fay/actions/workflows/ci.yml)
-[[https://img.shields.io/github/v/release/Vicious-Cycle/git-fay]](https://github.com/Vicious-Cycle/git-fay/releases/latest)
-[[https://img.shields.io/badge/License-MIT-blue.svg]](LICENSE)
-
-
+[![CI](https://github.com/Vicious-Cycle/git-fay/actions/workflows/ci.yml/badge.svg)](https://github.com/Vicious-Cycle/git-fay/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Vicious-Cycle/git-fay)](https://github.com/Vicious-Cycle/git-fay/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **Zero-conflict, AST-aware Git merge driver written in Rust.**
 
@@ -17,7 +15,7 @@ Stop fixing pointless `import`, `package.json`, and adjacent-function merge conf
 ### Linux & macOS (one-line installer)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Vicious-Cycle/git-fay/main/install.sh(https://raw.githubusercontent.com/Vicious-Cycle/git-fay/main/install.sh) | sh
+curl -fsSL https://raw.githubusercontent.com/Vicious-Cycle/git-fay/main/install.sh | sh
 ```
 
 ### Windows & Prebuilt Binaries
