@@ -137,6 +137,107 @@ fn git_merge_file(
     }
 }
 
+/// Resolves the parts of a `git merge-file` conflict that plain `git merge` would
+/// have resolved on its own. `git merge-file` merges neighbouring hunks more
+/// aggressively than `git merge`, so a change made identically on both sides can
+/// show up as a conflict. For every conflict hunk, lines that are identical on both
+/// sides at its start or end are moved out of the hunk, and a hunk whose two sides
+/// end up identical is replaced by that text.
+/// Returns the rewritten output and the number of conflicts that remain, or `None`
+/// if the markers cannot be parsed unambiguously.
+fn resolve_identical_hunks(conflicted: &[u8], marker_size: usize) -> Option<(Vec<u8>, usize)> {
+    let m = marker_size.max(1);
+    let open = b"<".repeat(m);
+    let mid = b"=".repeat(m);
+    let close = b">".repeat(m);
+    let base_mark = b"|".repeat(m);
+    let is_marker = |line: &[u8], mark: &[u8]| -> bool {
+        let body = line.strip_suffix(b"\n").unwrap_or(line);
+        let body = body.strip_suffix(b"\r").unwrap_or(body);
+        body.starts_with(mark) && (body.len() == mark.len() || body[mark.len()] == b' ')
+    };
+
+    let mut out: Vec<u8> = Vec::with_capacity(conflicted.len());
+    let mut remaining = 0usize;
+    let mut lines = conflicted.split_inclusive(|&b| b == b'\n').peekable();
+    while let Some(line) = lines.next() {
+        if !is_marker(line, &open) {
+            out.extend_from_slice(line);
+            continue;
+        }
+        let mut ours: Vec<&[u8]> = Vec::new();
+        let mut theirs: Vec<&[u8]> = Vec::new();
+        let open_line = line;
+        let mut mid_line: &[u8] = &mid;
+        let mut raw: Vec<&[u8]> = vec![line];
+        let mut section = 0u8; // 0 = ours, 1 = base (diff3), 2 = theirs
+        let mut closing: Option<&[u8]> = None;
+        for l in lines.by_ref() {
+            raw.push(l);
+            if is_marker(l, &open) {
+                return None;
+            }
+            if section == 0 && is_marker(l, &base_mark) {
+                section = 1;
+            } else if section < 2 && is_marker(l, &mid) {
+                mid_line = l;
+                section = 2;
+            } else if section == 2 && is_marker(l, &close) {
+                closing = Some(l);
+                break;
+            } else if section == 0 {
+                ours.push(l);
+            } else if section == 2 {
+                theirs.push(l);
+            }
+        }
+        let closing = closing?;
+        if section == 2 && raw.iter().any(|l| is_marker(l, &base_mark)) && ours != theirs {
+            // diff3-style hunk that really differs: keep it verbatim, base section included.
+            remaining += 1;
+            for l in raw {
+                out.extend_from_slice(l);
+            }
+            continue;
+        }
+        let prefix = ours
+            .iter()
+            .zip(theirs.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        for l in &ours[..prefix] {
+            out.extend_from_slice(l);
+        }
+        let (ours, theirs) = (&ours[prefix..], &theirs[prefix..]);
+        let suffix = ours
+            .iter()
+            .rev()
+            .zip(theirs.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let (o_mid, t_mid) = (
+            &ours[..ours.len() - suffix],
+            &theirs[..theirs.len() - suffix],
+        );
+        if !(o_mid.is_empty() && t_mid.is_empty()) {
+            remaining += 1;
+            out.extend_from_slice(open_line);
+            for l in o_mid {
+                out.extend_from_slice(l);
+            }
+            out.extend_from_slice(mid_line);
+            for l in t_mid {
+                out.extend_from_slice(l);
+            }
+            out.extend_from_slice(closing);
+        }
+        for l in &ours[ours.len() - suffix..] {
+            out.extend_from_slice(l);
+        }
+    }
+    Some((out, remaining))
+}
+
 /// Executes the Git custom merge driver protocol:
 /// Reads %O (base), %A (ours), %B (theirs), writes the merged output back to %A,
 /// and returns `Ok(true)` for a clean merge (exit 0) or `Ok(false)` for a conflict (exit 1).
@@ -158,9 +259,12 @@ pub fn run_merge_driver(
 
     let result = match git_merge_file(base_path, ours_path, theirs_path, marker_size) {
         Some((true, merged)) => MergeResult::Clean(merged),
-        Some((false, conflicted)) => match ast_only(&base, &ours, &theirs, effective_path) {
-            Some(merged) => MergeResult::Clean(merged),
-            None => MergeResult::Conflict(conflicted),
+        Some((false, conflicted)) => match resolve_identical_hunks(&conflicted, marker_size) {
+            Some((merged, 0)) => MergeResult::Clean(merged),
+            refined => match ast_only(&base, &ours, &theirs, effective_path) {
+                Some(merged) => MergeResult::Clean(merged),
+                None => MergeResult::Conflict(refined.map_or(conflicted, |(out, _)| out)),
+            },
         },
         None => merge_bytes(&base, &ours, &theirs, effective_path),
     };
@@ -337,5 +441,47 @@ mod tests {
         let (clean, out) = run_driver("m.py", base, ours, theirs);
         assert!(clean);
         assert!(out.contains("x = 10") && out.contains("y = 20"));
+    }
+    #[test]
+    fn test_resolve_identical_hunks_takes_common_text() {
+        let c = b"keep\n<<<<<<< ours\nsame\n=======\nsame\n>>>>>>> theirs\nend\n";
+        assert_eq!(
+            resolve_identical_hunks(c, 7),
+            Some((b"keep\nsame\nend\n".to_vec(), 0))
+        );
+    }
+
+    #[test]
+    fn test_resolve_identical_hunks_trims_common_edges_only() {
+        let c = b"<<<<<<< ours\nA\nx\nZ\n=======\nA\ny\nZ\n>>>>>>> theirs\n";
+        let (out, left) = resolve_identical_hunks(c, 7).unwrap();
+        assert_eq!(left, 1);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "A\n<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\nZ\n"
+        );
+    }
+
+    #[test]
+    fn test_resolve_identical_hunks_keeps_real_conflict_and_crlf() {
+        let c = b"<<<<<<< ours\r\nx\r\n=======\r\ny\r\n>>>>>>> theirs\r\n";
+        assert_eq!(resolve_identical_hunks(c, 7), Some((c.to_vec(), 1)));
+    }
+
+    #[test]
+    fn test_resolve_identical_hunks_rejects_broken_markers() {
+        assert_eq!(resolve_identical_hunks(b"<<<<<<< ours\nx\n", 7), None);
+    }
+
+    #[test]
+    fn test_driver_resolves_identical_change_on_both_sides() {
+        // Both sides add the same block separated by a blank line: `git merge-file`
+        // reports a conflict here, plain `git merge` does not (Flask ctx.py regression).
+        let base = "a\n\nb\nc\n";
+        let ours = "a\n\nX\n\nb\nc\n";
+        let theirs = "a\n\nX\n\nb\nc\n";
+        let (clean, out) = run_driver("same.txt", base, ours, theirs);
+        assert!(clean);
+        assert_eq!(out, ours);
     }
 }
