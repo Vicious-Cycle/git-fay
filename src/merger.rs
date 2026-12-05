@@ -189,6 +189,7 @@ pub fn run_merge_driver(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn test_identical_changes_merge_cleanly() {
@@ -294,7 +295,9 @@ mod tests {
     }
     /// Runs the full driver on three in-memory versions inside a scratch dir.
     fn run_driver(name: &str, base: &str, ours: &str, theirs: &str) -> (bool, String) {
-        let dir = std::env::temp_dir().join(format!("fay-test-{}-{name}", std::process::id()));
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("fay-test-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let (b, o, t) = (dir.join("base"), dir.join("ours"), dir.join("theirs"));
