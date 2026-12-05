@@ -94,6 +94,7 @@ struct JsonPair<'a> {
     value_raw: &'a str,
 }
 
+#[allow(clippy::manual_find)]
 fn first_object_node(tree: &Tree) -> Option<Node<'_>> {
     let root = tree.root_node();
     let mut cursor = root.walk();
