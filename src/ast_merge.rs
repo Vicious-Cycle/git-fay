@@ -463,8 +463,7 @@ fn merge_body_items(
 ) -> Option<Vec<String>> {
     let base_map: HashMap<&ItemKey, &TopLevelItem> = base.iter().map(|i| (&i.key, i)).collect();
     let ours_map: HashMap<&ItemKey, &TopLevelItem> = ours.iter().map(|i| (&i.key, i)).collect();
-    let theirs_map: HashMap<&ItemKey, &TopLevelItem> =
-        theirs.iter().map(|i| (&i.key, i)).collect();
+    let theirs_map: HashMap<&ItemKey, &TopLevelItem> = theirs.iter().map(|i| (&i.key, i)).collect();
 
     let mut ordered_keys: Vec<&ItemKey> = ours.iter().map(|i| &i.key).collect();
     let ours_keys: HashSet<&ItemKey> = ordered_keys.iter().copied().collect();
@@ -566,7 +565,8 @@ mod tests {
 
     #[test]
     fn test_json_package_dependencies_merge_cleanly() {
-        let base = "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"react\": \"^18.0.0\"\n  }\n}\n";
+        let base =
+            "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"react\": \"^18.0.0\"\n  }\n}\n";
         let ours = "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"react\": \"^18.0.0\",\n    \"axios\": \"^1.7.0\"\n  }\n}\n";
         let theirs = "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"react\": \"^18.0.0\",\n    \"zod\": \"^3.23.0\"\n  }\n}\n";
 
