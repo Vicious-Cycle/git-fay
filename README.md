@@ -5,6 +5,7 @@
 [[https://img.shields.io/badge/License-MIT-blue.svg]](LICENSE)
 
 
+
 **Zero-conflict, AST-aware Git merge driver written in Rust.**
 
 Stop fixing pointless `import`, `package.json`, and adjacent-function merge conflicts by hand—especially when parallel branches or AI coding agents touch the same files.
