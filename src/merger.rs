@@ -1,0 +1,182 @@
+use anyhow::{Context, Result};
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum MergeResult {
+    Clean(Vec<u8>),
+    Conflict(Vec<u8>),
+}
+
+/// Normalize CRLF line endings to LF for deterministic merging.
+fn normalize_lf(input: &str) -> String {
+    if input.contains("\r\n") {
+        input.replace("\r\n", "\n")
+    } else {
+        input.to_string()
+    }
+}
+
+/// Restore CRLF line endings if the current branch (`ours`) originally used CRLF.
+fn restore_line_endings(merged: String, use_crlf: bool) -> String {
+    if use_crlf {
+        merged.replace('\n', "\r\n")
+    } else {
+        merged
+    }
+}
+
+/// Pure in-memory 3-way merge.
+/// Phase 1 provides fast-path equality checks, binary/UTF-8 safety, CRLF preservation,
+/// and deterministic 3-way merging via `diffy`.
+/// Phase 2 will plug Tree-sitter AST resolution in before falling back to line merge.
+pub fn merge_bytes(base: &[u8], ours: &[u8], theirs: &[u8]) -> MergeResult {
+    // Fast paths: zero work when one side is unchanged or both sides made identical edits
+    if ours == theirs {
+        return MergeResult::Clean(ours.to_vec());
+    }
+    if ours == base {
+        return MergeResult::Clean(theirs.to_vec());
+    }
+    if theirs == base {
+        return MergeResult::Clean(ours.to_vec());
+    }
+
+    // Binary / non-UTF-8 safety: never corrupt non-text files
+    let (Ok(base_str), Ok(ours_str), Ok(theirs_str)) = (
+        std::str::from_utf8(base),
+        std::str::from_utf8(ours),
+        std::str::from_utf8(theirs),
+    ) else {
+        return MergeResult::Conflict(ours.to_vec());
+    };
+
+    let use_crlf = ours_str.contains("\r\n");
+    let base_norm = normalize_lf(base_str);
+    let ours_norm = normalize_lf(ours_str);
+    let theirs_norm = normalize_lf(theirs_str);
+
+    match diffy::merge(&base_norm, &ours_norm, &theirs_norm) {
+        Ok(merged) => MergeResult::Clean(restore_line_endings(merged, use_crlf).into_bytes()),
+        Err(conflicted) => {
+            MergeResult::Conflict(restore_line_endings(conflicted, use_crlf).into_bytes())
+        }
+    }
+}
+
+/// Executes the Git custom merge driver protocol:
+/// Reads %O (base), %A (ours), %B (theirs), writes the merged output back to %A,
+/// and returns `Ok(true)` for a clean merge (exit 0) or `Ok(false)` for a conflict (exit 1).
+pub fn run_merge_driver(
+    base_path: &Path,
+    ours_path: &Path,
+    theirs_path: &Path,
+    _marker_size: usize,
+    _file_path: Option<&Path>,
+) -> Result<bool> {
+    let base = fs::read(base_path)
+        .with_context(|| format!("failed to read base file {}", base_path.display()))?;
+    let ours = fs::read(ours_path)
+        .with_context(|| format!("failed to read ours file {}", ours_path.display()))?;
+    let theirs = fs::read(theirs_path)
+        .with_context(|| format!("failed to read theirs file {}", theirs_path.display()))?;
+
+    match merge_bytes(&base, &ours, &theirs) {
+        MergeResult::Clean(bytes) => {
+            fs::write(ours_path, bytes)
+                .with_context(|| format!("failed to write merged output to {}", ours_path.display()))?;
+            Ok(true)
+        }
+        MergeResult::Conflict(bytes) => {
+            fs::write(ours_path, bytes).with_context(|| {
+                format!("failed to write conflict output to {}", ours_path.display())
+            })?;
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_identical_changes_merge_cleanly() {
+        let base = b"fn a() {}\n";
+        let ours = b"fn a() { 1 }\n";
+        let theirs = b"fn a() { 1 }\n";
+        assert_eq!(merge_bytes(base, ours, theirs), MergeResult::Clean(ours.to_vec()));
+    }
+
+    #[test]
+    fn test_only_theirs_changed() {
+        let base = b"line1\nline2\n";
+        let ours = b"line1\nline2\n";
+        let theirs = b"line1\nline2_updated\n";
+        assert_eq!(
+            merge_bytes(base, ours, theirs),
+            MergeResult::Clean(theirs.to_vec())
+        );
+    }
+
+    #[test]
+    fn test_only_ours_changed() {
+        let base = b"line1\nline2\n";
+        let ours = b"line1_updated\nline2\n";
+        let theirs = b"line1\nline2\n";
+        assert_eq!(
+            merge_bytes(base, ours, theirs),
+            MergeResult::Clean(ours.to_vec())
+        );
+    }
+
+    #[test]
+    fn test_non_overlapping_changes_merge_cleanly() {
+        let base = b"line1\nline2\nline3\nline4\nline5\n";
+        let ours = b"line1_ours\nline2\nline3\nline4\nline5\n";
+        let theirs = b"line1\nline2\nline3\nline4\nline5_theirs\n";
+        let expected = b"line1_ours\nline2\nline3\nline4\nline5_theirs\n";
+        assert_eq!(
+            merge_bytes(base, ours, theirs),
+            MergeResult::Clean(expected.to_vec())
+        );
+    }
+
+    #[test]
+    fn test_overlapping_changes_produce_conflict() {
+        let base = b"let x = 1;\n";
+        let ours = b"let x = 2;\n";
+        let theirs = b"let x = 3;\n";
+        match merge_bytes(base, ours, theirs) {
+            MergeResult::Conflict(bytes) => {
+                let text = String::from_utf8(bytes).unwrap();
+                assert!(text.contains("<<<<<<<"));
+                assert!(text.contains(">>>>>>>"));
+            }
+            MergeResult::Clean(_) => panic!("expected conflict on overlapping edits"),
+        }
+    }
+
+    #[test]
+    fn test_crlf_preservation() {
+        let base = b"a\r\nb\r\nc\r\nd\r\ne\r\n";
+        let ours = b"a_1\r\nb\r\nc\r\nd\r\ne\r\n";
+        let theirs = b"a\r\nb\r\nc\r\nd\r\ne_2\r\n";
+        let expected = b"a_1\r\nb\r\nc\r\nd\r\ne_2\r\n";
+        assert_eq!(
+            merge_bytes(base, ours, theirs),
+            MergeResult::Clean(expected.to_vec())
+        );
+    }
+
+    #[test]
+    fn test_binary_file_returns_conflict_without_corruption() {
+        let base = &[0x00, 0xFF, 0x10];
+        let ours = &[0x00, 0xFE, 0x10];
+        let theirs = &[0x00, 0xFD, 0x10];
+        assert_eq!(
+            merge_bytes(base, ours, theirs),
+            MergeResult::Conflict(ours.to_vec())
+        );
+    }
+}

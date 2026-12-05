@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --all-targets
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: End-to-end Git merge driver test
+        run: |
+          export PATH="$PWD/target/release:$PATH"
+          TMP_REPO=$(mktemp -d)
+          cd "$TMP_REPO"
+          git init -b main
+          git config user.name "CI Bot"
+          git config user.email "ci@example.com"
+          git-fay init
+          git-fay doctor
+
+          printf "line1\nline2\nline3\nline4\nline5\n" > app.ts
+          git add .
+          git commit -m "base"
+
+          git checkout -b feature/a
+          printf "line1_a\nline2\nline3\nline4\nline5\n" > app.ts
+          git commit -am "edit top"
+
+          git checkout main
+          git checkout -b feature/b
+          printf "line1\nline2\nline3\nline4\nline5_b\n" > app.ts
+          git commit -am "edit bottom"
+
+          git merge feature/a --no-edit
+          grep -q "line1_a" app.ts
+          grep -q "line5_b" app.ts
+          echo "E2E merge test passed!"
